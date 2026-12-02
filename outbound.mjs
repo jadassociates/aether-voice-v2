@@ -17,8 +17,22 @@ export function verifyTelnyxWebhook(raw, headers, publicKey, now = Date.now()) {
 
 export const WORKSPACE_CALL_PROFILES = {
   "6af7af661a790b508ba68668": { from: "+17874224202", businessName: "AETHER Technologies" },
-  "6af10aa99b47afc47c29c90f": { from: "+17874224204", businessName: "ASEGURARTE PR" }
 };
+const transferredNumber = "+17874224204";
+const santosPalaciosWorkspace = "6ad4f514b23a65b558a7b167";
+
+export function workspaceCallProfile(workspaceId, env = process.env) {
+  if (workspaceId !== santosPalaciosWorkspace) {
+    return Object.hasOwn(WORKSPACE_CALL_PROFILES, workspaceId) ? WORKSPACE_CALL_PROFILES[workspaceId] : null;
+  }
+  try {
+    const assignment = JSON.parse(env.AETHER_INBOUND_CLIENTS_JSON || "{}")?.[transferredNumber];
+    if (assignment?.clientId !== workspaceId || !/^santos\s*(?:y|&)\s*palacios\b/i.test(assignment.businessName || "")) return null;
+    return { from: transferredNumber, businessName: "Santos y Palacios", requiresReservation: true };
+  } catch {
+    return null;
+  }
+}
 
 export function createOutbound({ env = process.env, request = fetch, log = () => {}, onReady = () => {}, onEnd = () => {}, onChange = () => {} } = {}) {
   const records = new Map();
@@ -63,13 +77,28 @@ export function createOutbound({ env = process.env, request = fetch, log = () =>
   function summary(record) {
     return { request_id: record.id, status: record.status, call_control_id: record.pstnId || null };
   }
-  async function start(body) {
+  async function start(body, { workspaceRoute = false } = {}) {
     if (!readiness().ready) return { code: 503, body: { error: 'Outbound is not configured', ...readiness() } };
     const id = String(body.request_id || '');
     const workspaceId = body.workspace_tracking === true ? String(body.client_account_id || "6af7af661a790b508ba68668") : "";
-    const profile = WORKSPACE_CALL_PROFILES[workspaceId];
+    const profile = workspaceCallProfile(workspaceId, env);
     const from = body.workspace_tracking === true ? profile?.from : config.from;
     if (!from || (body.from && body.from !== from)) return { code: 403, body: { error: "Source line does not match workspace" } };
+    let timeLimit = 600;
+    if (from === transferredNumber) {
+      const reservation = body.usage_reservation;
+      const now = Date.now();
+      const starts = Date.parse(reservation?.starts_at);
+      const ends = Date.parse(reservation?.ends_at);
+      if (!workspaceRoute || !profile?.requiresReservation || reservation?.request_id !== id ||
+          reservation?.workspace_id !== workspaceId || !Number.isSafeInteger(reservation?.seconds) ||
+          reservation.seconds < 1 || reservation.seconds > 600 ||
+          ends - starts !== 30 * 24 * 60 * 60 * 1000 || !(now >= starts && now < ends)) {
+        return { code: 403, body: { error: 'A valid workspace usage reservation is required' } };
+      }
+      timeLimit = Math.min(reservation.seconds, Math.floor((ends - now) / 1000) - 30);
+      if (timeLimit < 1) return { code: 403, body: { error: 'The workspace allowance is expiring' } };
+    }
     const to = String(body.to || '');
     const reason = String(body.call_reason || '').trim();
     const name = String(body.contact_name || '').trim();
@@ -86,7 +115,7 @@ export function createOutbound({ env = process.env, request = fetch, log = () =>
     }
     if (records.size >= 1000) return { code: 503, body: { error: 'Outbound request ledger is full; operator review required' } };
     const token = crypto.createHmac('sha256', config.secret).update(`outbound:${id}`).digest('hex');
-    const record = { id, fingerprint, token, name, reason, status: 'dialing', mediaReady: false, direction: 'outbound', to, from, workspaceId, businessName: profile?.businessName || '', tracking: body.workspace_tracking === true, callerTurns: [], sequence: 0 };
+    const record = { id, fingerprint, token, name, reason, status: 'dialing', mediaReady: false, direction: 'outbound', to, from, workspaceId, businessName: profile?.businessName || '', tracking: body.workspace_tracking === true, timeLimit, callerTurns: [], sequence: 0 };
     record.calendarConnection=validatedCalendarGrant(body.calendar_connection,workspaceId,id);
     if(record.calendarConnection){
       const expiry=setTimeout(()=>{record.calendarConnection=null;},Math.max(0,Date.parse(record.calendarConnection.expires_at)-Date.now()));expiry.unref?.();record.calendarExpiry=expiry;
@@ -96,7 +125,7 @@ export function createOutbound({ env = process.env, request = fetch, log = () =>
       const call = await api('/calls', { connection_id: config.connection, from, to,
         from_display_name: record.tracking ? record.businessName : /\b(aether|ae7h3r|ether technologies|aether technologies)\b/i.test(reason) ? 'AETHER Technologies' : 'JAD Associates', command_id: command(record, 'pstn'),
         client_state: clientState(record, 'pstn'), webhook_url: config.webhook, webhook_url_method: 'POST',
-        timeout_secs: 30, time_limit_secs: 600, retry_on_timeout: false });
+        timeout_secs: 30, time_limit_secs: timeLimit, retry_on_timeout: false });
       record.pstnId ||= call.call_control_id;
       changed(record);
       log('info', 'outbound_started', { request_id: id });
@@ -143,7 +172,7 @@ export function createOutbound({ env = process.env, request = fetch, log = () =>
             link_to: record.pstnId, bridge_on_answer: true, prevent_double_bridge: true,
             custom_headers: [{ name: 'X-Aether-Outbound-Token', value: record.token }],
             sip_transport_protocol: 'TLS', media_encryption: 'SRTP', preferred_codecs: 'OPUS,PCMU,PCMA',
-            timeout_secs: 20, time_limit_secs: 600, retry_on_timeout: false });
+            timeout_secs: 20, time_limit_secs: record.timeLimit, retry_on_timeout: false });
           record.sipId ||= call.call_control_id;
         } catch {
           record.status = 'failed'; await hangup(record, record.pstnId);
