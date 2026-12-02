@@ -3,7 +3,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import WebSocket from "ws";
 import OpenAI from "openai";
-import { createOutbound, WORKSPACE_CALL_PROFILES } from "./outbound.mjs";
+import { createOutbound, workspaceCallProfile } from "./outbound.mjs";
 import { createCallReporter } from "./call-reporter.mjs";
 import { createInbound } from "./inbound.mjs";
 import { waitForPlayout } from "./playout.mjs";
@@ -969,14 +969,14 @@ const server = http.createServer(async (req, res) => {
       const token = String(req.headers["x-aether-tool-key"] || "");
       if (!AETHER_VOICE_TOOL_KEY || !timingSafeEqual(token, AETHER_VOICE_TOOL_KEY)) return json(res,401,{error:"Unauthorized"});
       const body = await readJson(req);
-      const workspaceProfile = WORKSPACE_CALL_PROFILES[String(body.client_account_id || "")];
+      const workspaceProfile = workspaceCallProfile(String(body.client_account_id || ""));
       if (!workspaceProfile || body.from !== workspaceProfile.from ||
           (body.client_account_id === "6af7af661a790b508ba68668" && process.env.AETHER_OUTBOUND_FROM !== workspaceProfile.from) || body.owner_approved !== true ||
           !/^mind-[a-f0-9-]{36}$/.test(String(body.request_id || ""))) {
         return json(res,403,{error:"Workspace call scope mismatch"});
       }
       const result = await outbound.start({request_id:body.request_id,to:body.to,contact_name:body.contact_name,
-        call_reason:body.call_reason,client_account_id:body.client_account_id,from:workspaceProfile.from,owner_approved:true,workspace_tracking:true,calendar_connection:validatedCalendarGrant(body.calendar_connection,body.client_account_id,body.request_id)});
+        call_reason:body.call_reason,client_account_id:body.client_account_id,from:workspaceProfile.from,owner_approved:true,workspace_tracking:true,usage_reservation:body.usage_reservation,calendar_connection:validatedCalendarGrant(body.calendar_connection,body.client_account_id,body.request_id)},{workspaceRoute:true});
       return json(res,result.code,result.body);
     }
     if (req.method === "POST" && url.pathname === "/outbound/test-owner") {
