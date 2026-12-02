@@ -17,8 +17,16 @@ export function verifyTelnyxWebhook(raw, headers, publicKey, now = Date.now()) {
 
 export const WORKSPACE_CALL_PROFILES = {
   "6af7af661a790b508ba68668": { from: "+17874224202", businessName: "AETHER Technologies" },
-  "6af10aa99b47afc47c29c90f": { from: "+17874224204", businessName: "ASEGURARTE PR" }
 };
+ // Resolve the transferred line from the authoritative inbound assignment; never retain the former tenant.
+const transferredNumber = "+17874224204";
+const transferredClient = JSON.parse(process.env.AETHER_INBOUND_CLIENTS_JSON || "{}")[transferredNumber];
+if (transferredClient && /^[a-f0-9]{24}$/.test(transferredClient.clientId || "") &&
+    transferredClient.clientId !== "6af10aa99b47afc47c29c90f" &&
+    !Object.hasOwn(WORKSPACE_CALL_PROFILES, transferredClient.clientId) &&
+    /^santos\s*(?:y|&)\s*palacios(?:\b|$)/i.test(transferredClient.businessName || "")) {
+  WORKSPACE_CALL_PROFILES[transferredClient.clientId] = { from: transferredNumber, businessName: transferredClient.businessName };
+}
 
 export function createOutbound({ env = process.env, request = fetch, log = () => {}, onReady = () => {}, onEnd = () => {}, onChange = () => {} } = {}) {
   const records = new Map();
