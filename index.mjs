@@ -7,7 +7,7 @@ import { createOutbound, workspaceCallProfile } from "./outbound.mjs";
 import { createCallReporter } from "./call-reporter.mjs";
 import { createInbound } from "./inbound.mjs";
 import { waitForPlayout } from "./playout.mjs";
-import { isSpagOutbound, spagGreeting, spagPurpose } from "./spag-outbound-purpose.mjs";
+import { isSpagOutbound, spagGreeting, spagPurpose, createSpagDelivery, spagCallerTurn, spagDeliveryResponse, spagDeliveryEvent, spagCanEnd, spagShouldRetry } from "./spag-outbound-purpose.mjs";
 
 const {
   PORT = "3000",
@@ -285,7 +285,13 @@ function createResponse(state, extra = {}) {
 
 function maybeRespondToCaller(state) {
   if (!state.pendingCallerTurn || state.closed || state.toolRunning || state.responseActive || (state.context && !state.context.mediaReady)) return;
-  createResponse(state);
+  const delivery=spagDeliveryResponse(state.spagDelivery);
+  if(state.spagDelivery?.deliveryRequested&&!delivery)return;
+  if(state.spagDelivery&&!state.spagDelivery.identity&&!state.spagDelivery.termination){
+    createResponse(state,{response:{instructions:"Aún no se ha confirmado el contacto. Pregunta de forma natural si es la persona indicada, sin revelar ni anticipar el motivo. Si no se puede confirmar, no inventes identidad. No marques ni agendes.",tool_choice:"none",tools:[]}});
+    return;
+  }
+  createResponse(state, delivery || {});
 }
 
 function flushPendingToolOutput(state) {
@@ -300,7 +306,11 @@ function flushPendingToolOutput(state) {
       output: JSON.stringify(output),
     },
   });
-  createResponse(state);
+  if(state.spagDelivery && !spagCanEnd(state.spagDelivery)) {
+    const delivery=spagDeliveryResponse(state.spagDelivery);
+    if(delivery)createResponse(state,delivery);
+    else if(!state.spagDelivery.identity&&!state.spagDelivery.deliveryRequested) createResponse(state,{response:{instructions:"Verifica si hablas con la persona correcta o permite terminar. No comuniques datos privados ni un mensaje no autorizado.",tool_choice:"none",tools:[]}});
+  } else createResponse(state);
   return true;
 }
 
@@ -351,6 +361,13 @@ async function handleFunctionCall(state, item) {
   }
 
   if (name === "end_call" && (state.context || !state.tenant)) {
+    if(!spagCanEnd(state.spagDelivery)){
+      log("warn","spag_hangup_blocked_before_message_playout",{session:state.callId,identity_confirmed:state.spagDelivery.identity,delivery_attempts:state.spagDelivery.attempts});
+      state.pendingToolOutput={toolCallId,output:{success:false,error:"The approved message has not completed verified provider playout. Speak the actual message if identity and privacy permit; do not announce that you will speak it or attempt to hang up again."}};
+      state.toolRunning=false;
+      flushPendingToolOutput(state);
+      return;
+    }
     log("info", "call_hangup_requested", { session: state.callId });
     try {
       if (!await waitForPlayout(state)) {
@@ -515,6 +532,7 @@ function attach(callId, context = null, tenant = null) {
     callId,
     context,
     tenant,
+    spagDelivery: createSpagDelivery(context),
     ws,
     closed: false,
     responseActive: false,
@@ -592,6 +610,7 @@ function attach(callId, context = null, tenant = null) {
         break;
 
       case "response.created":
+        spagDeliveryEvent(state.spagDelivery,event);
         state.responseActive = true;
         if (state.greetingPending && state.greetingResponseStartedAt === null) {
           state.greetingResponseStartedAt = Date.now();
@@ -604,6 +623,7 @@ function attach(callId, context = null, tenant = null) {
         break;
 
       case "output_audio_buffer.started":
+        spagDeliveryEvent(state.spagDelivery,event);
         state.assistantAudioActive = true;
         for (const update of state.playoutListeners || []) update();
         if (state.greetingPending && !state.greetingFirstAudioLogged) {
@@ -630,10 +650,14 @@ function attach(callId, context = null, tenant = null) {
         break;
 
       case "response.output_audio_transcript.done":
+        spagDeliveryEvent(state.spagDelivery,event);
+        if(spagShouldRetry(state.spagDelivery)){state.pendingCallerTurn=true;maybeRespondToCaller(state);}
         if(state.context?.calendarConnection)state.pendingCalendarSpeech=String(event.transcript||'').slice(0,2500);
         break;
 
       case "output_audio_buffer.stopped":
+        spagDeliveryEvent(state.spagDelivery,event);
+        if(state.spagDelivery?.delivered&&!state.spagPlayoutLogged){state.spagPlayoutLogged=true;log("info","spag_approved_message_playout_completed",{session:callId});}
         if(state.context?.calendarConnection && state.pendingCalendarSpeech){
           state.context.calendarDialogue||=[];
           state.context.calendarDialogue.push({role:'assistant',text:state.pendingCalendarSpeech});
@@ -643,9 +667,11 @@ function attach(callId, context = null, tenant = null) {
         state.assistantAudioActive = false;
         for (const update of state.playoutListeners || []) update();
         log("info", "assistant_audio_stopped", { session: callId });
+        if(spagShouldRetry(state.spagDelivery)){state.pendingCallerTurn=true;maybeRespondToCaller(state);}
         break;
 
       case "output_audio_buffer.cleared":
+        spagDeliveryEvent(state.spagDelivery,event);
         state.pendingCalendarSpeech="";
         log("warn", "assistant_audio_cleared", { session: callId });
         state.assistantAudioActive = false;
@@ -653,6 +679,11 @@ function attach(callId, context = null, tenant = null) {
         break;
 
       case "response.done": {
+        spagDeliveryEvent(state.spagDelivery,event);
+        if(state.spagDelivery?.delivered&&!state.spagPlayoutLogged){
+          state.spagPlayoutLogged=true;
+          log("info","spag_approved_message_playout_completed",{session:callId});
+        }
         state.responseActive = false;
         const usage = realtimeUsageCost(event.response?.usage);
         state.estimatedUsageCostUsd = Number(state.estimatedUsageCostUsd || 0) + usage.costUsd;
@@ -688,6 +719,7 @@ function attach(callId, context = null, tenant = null) {
           await handleFunctionCall(state, item);
         }
         flushPendingToolOutput(state);
+        if(spagShouldRetry(state.spagDelivery))state.pendingCallerTurn=true;
         maybeRespondToCaller(state);
         break;
       }
@@ -726,6 +758,11 @@ function attach(callId, context = null, tenant = null) {
           state.context.callerTurns.push(transcript.slice(0, 1000));
           state.context.callerTurns = state.context.callerTurns.slice(-20);
         }
+        if(state.spagDelivery){
+          spagCallerTurn(state.spagDelivery,transcript);
+          state.pendingCallerTurn=true;
+          maybeRespondToCaller(state);
+        }
         log("info", "caller_turn_transcript_ready", {
           session: callId,
           transcript_chars: transcript.length
@@ -733,7 +770,12 @@ function attach(callId, context = null, tenant = null) {
         break;
       }
 
+      case "conversation.item.input_audio_transcription.failed":
+        if(state.spagDelivery){state.pendingCallerTurn=true;maybeRespondToCaller(state);}
+        break;
+
       case "input_audio_buffer.speech_stopped":
+        if(state.spagDelivery)break; // Wait for the transcript before selecting the delivery turn.
         state.pendingCallerTurn = true;
         log("debug", "caller_speech_stopped_responding_without_transcript_gate", { session: callId });
         maybeRespondToCaller(state);
