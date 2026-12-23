@@ -54,12 +54,13 @@ export function createSpagDelivery(context) {
     if(extra.length)literal+=" Que esté lleno de "+extra.join(", ").replace(/, ([^,]+)$/," y $1")+".";
     if(/\b(?:servicio[s]?|disposicion|eventualidad)\b/.test(normalized))literal+=" Estamos a tu disposición.";
   }
-  return {name,first,reason,literal,holiday,identity:false,termination:false,delivered:false,deliveryRequested:false,attempts:0,frame:null};
+  return {name,first,reason,literal,holiday,identity:false,termination:false,delivered:false,deliveryRequested:false,attempts:0,frame:null,awaitingExitConsent:false,failureAsked:false};
 }
 export function spagCallerTurn(d,transcript){
   if(!d)return;
   const t=fold(transcript);
-  if(t==="no"||stopWords.test(t)){d.termination=true;return;}
+  if(d.awaitingExitConsent&&/^(?:si|correcto|afirmativo|claro|terminemos)(?: |$)/.test(t)&&!/\b(?:pero|no)\b/.test(t)){d.termination=true;return;}
+  if((t==="no"&&!d.awaitingExitConsent)||stopWords.test(t)){d.termination=true;return;}
   if(d.identity||!t)return;
   if(d.name){
     const n=fold(d.first);
@@ -121,3 +122,10 @@ export function spagDeliveryEvent(d,event){
 export function spagCanEnd(d){return !d||d.termination||d.delivered;}
 export function spagShouldRetry(d){const f=d?.frame;return !!(d&&d.identity&&!d.termination&&!d.delivered&&!d.deliveryRequested&&d.attempts<2&&f?.completed&&f.stopped&&f.transcript&&!f.cleared);}
 
+
+export function spagFailureResponse(d){
+  if(!d||d.termination||d.delivered||d.deliveryRequested||d.attempts<2||d.failureAsked)return null;
+  d.failureAsked=true;d.awaitingExitConsent=true;
+  return {response:{instructions:"Di exactamente: «Perdona, no pude completar el mensaje. ¿Prefieres que terminemos la llamada?». Espera la respuesta. No cuelgues ni prometas que el mensaje se entregó.",tool_choice:"none",tools:[]}};
+}
+export function spagNeedsFailureTurn(d){const f=d?.frame;return !!(d&&!d.termination&&!d.delivered&&!d.deliveryRequested&&d.attempts>=2&&!d.failureAsked&&f?.completed&&f.stopped&&f.transcript&&!f.cleared);}
