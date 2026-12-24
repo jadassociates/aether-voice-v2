@@ -7,7 +7,7 @@ import { createOutbound, workspaceCallProfile } from "./outbound.mjs";
 import { createCallReporter } from "./call-reporter.mjs";
 import { createInbound } from "./inbound.mjs";
 import { waitForPlayout } from "./playout.mjs";
-import { isSpagOutbound, spagGreeting, spagPurpose, createSpagDelivery, spagCallerTurn, spagDeliveryResponse, spagDeliveryEvent, spagCanEnd, spagShouldRetry } from "./spag-outbound-purpose.mjs";
+import { isSpagOutbound, spagGreeting, spagPurpose, createSpagDelivery, spagCallerTurn, spagDeliveryResponse, spagDeliveryEvent, spagCanEnd, spagShouldRetry, spagFailureResponse, spagNeedsFailureTurn } from "./spag-outbound-purpose.mjs";
 
 const {
   PORT = "3000",
@@ -287,6 +287,11 @@ function maybeRespondToCaller(state) {
   if (!state.pendingCallerTurn || state.closed || state.toolRunning || state.responseActive || (state.context && !state.context.mediaReady)) return;
   const delivery=spagDeliveryResponse(state.spagDelivery);
   if(state.spagDelivery?.deliveryRequested&&!delivery)return;
+  const recovery=spagFailureResponse(state.spagDelivery);
+  if(recovery){createResponse(state,recovery);return;}
+  if(state.spagDelivery?.awaitingExitConsent&&!state.spagDelivery.termination){
+    createResponse(state,{response:{instructions:"Escucha y contesta brevemente. Explica con honestidad que no se pudo completar el mensaje. Si la persona pide terminar, respeta su decisión. No afirmes que el mensaje fue entregado ni vuelvas a intentar compartirlo.",tool_choice:"none",tools:[]}});return;
+  }
   if(state.spagDelivery&&!state.spagDelivery.identity&&!state.spagDelivery.termination){
     createResponse(state,{response:{instructions:"Aún no se ha confirmado el contacto. Pregunta de forma natural si es la persona indicada, sin revelar ni anticipar el motivo. Si no se puede confirmar, no inventes identidad. No marques ni agendes.",tool_choice:"none",tools:[]}});
     return;
@@ -307,7 +312,7 @@ function flushPendingToolOutput(state) {
     },
   });
   if(state.spagDelivery && !spagCanEnd(state.spagDelivery)) {
-    const delivery=spagDeliveryResponse(state.spagDelivery);
+    const delivery=spagDeliveryResponse(state.spagDelivery)||spagFailureResponse(state.spagDelivery);
     if(delivery)createResponse(state,delivery);
     else if(!state.spagDelivery.identity&&!state.spagDelivery.deliveryRequested) createResponse(state,{response:{instructions:"Verifica si hablas con la persona correcta o permite terminar. No comuniques datos privados ni un mensaje no autorizado.",tool_choice:"none",tools:[]}});
   } else createResponse(state);
@@ -651,7 +656,7 @@ function attach(callId, context = null, tenant = null) {
 
       case "response.output_audio_transcript.done":
         spagDeliveryEvent(state.spagDelivery,event);
-        if(spagShouldRetry(state.spagDelivery)){state.pendingCallerTurn=true;maybeRespondToCaller(state);}
+        if(spagShouldRetry(state.spagDelivery)||spagNeedsFailureTurn(state.spagDelivery)){state.pendingCallerTurn=true;maybeRespondToCaller(state);}
         if(state.context?.calendarConnection)state.pendingCalendarSpeech=String(event.transcript||'').slice(0,2500);
         break;
 
@@ -667,7 +672,7 @@ function attach(callId, context = null, tenant = null) {
         state.assistantAudioActive = false;
         for (const update of state.playoutListeners || []) update();
         log("info", "assistant_audio_stopped", { session: callId });
-        if(spagShouldRetry(state.spagDelivery)){state.pendingCallerTurn=true;maybeRespondToCaller(state);}
+        if(spagShouldRetry(state.spagDelivery)||spagNeedsFailureTurn(state.spagDelivery)){state.pendingCallerTurn=true;maybeRespondToCaller(state);}
         break;
 
       case "output_audio_buffer.cleared":
@@ -719,7 +724,7 @@ function attach(callId, context = null, tenant = null) {
           await handleFunctionCall(state, item);
         }
         flushPendingToolOutput(state);
-        if(spagShouldRetry(state.spagDelivery))state.pendingCallerTurn=true;
+        if(spagShouldRetry(state.spagDelivery)||spagNeedsFailureTurn(state.spagDelivery))state.pendingCallerTurn=true;
         maybeRespondToCaller(state);
         break;
       }
