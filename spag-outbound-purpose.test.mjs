@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { isSpagOutbound, spagGreeting, spagPurpose, createSpagDelivery, spagCallerTurn, spagDeliveryResponse, spagDeliveryEvent, spagCanEnd, spagShouldRetry } from "./spag-outbound-purpose.mjs";
+import { isSpagOutbound, spagGreeting, spagPurpose, createSpagDelivery, spagCallerTurn, spagDeliveryResponse, spagDeliveryEvent, spagCanEnd, spagShouldRetry, spagFailureResponse, spagNeedsFailureTurn } from "./spag-outbound-purpose.mjs";
 const base = {tracking:true,workspaceId:"6ad4f514b23a65b558a7b167",reason:"Desearles una feliz Navidad y un próspero año 2027"};
 test("only tracked SPAG requests use the scoped contract",()=> {
   assert.equal(isSpagOutbound(base),true);
@@ -114,4 +114,29 @@ test("runtime gates SPAG input on transcript, observes audio events and enforces
   assert.match(source,/spagCallerTurn\(state\.spagDelivery,transcript\)/);
   assert.match(source,/if\(!spagCanEnd\(state\.spagDelivery\)\)/);
   assert.match(source,/spagDeliveryEvent\(state\.spagDelivery,event\)/);
+});
+
+test("two failed delivery attempts trigger one bounded honest recovery and explicit exit consent",()=>{
+  const d=createSpagDelivery(incident);spagCallerTurn(d,"Sí");startDelivery(d);
+  finishDelivery(d,"Perfecto, déjame compartirte el mensaje.");
+  assert.ok(spagDeliveryResponse(d));
+  event(d,"response.created",{response:{id:"r2"}});event(d,"output_audio_buffer.started",{response_id:"r2"});
+  event(d,"response.output_audio_transcript.done",{response_id:"r2",transcript:"Perfecto, déjame compartirte el mensaje."});
+  event(d,"response.done",{response:{id:"r2",status:"completed"}});
+  event(d,"output_audio_buffer.stopped",{response_id:"r2"});
+  assert.equal(spagNeedsFailureTurn(d),true);
+  const recovery=spagFailureResponse(d);
+  assert.match(recovery.response.instructions,/no pude completar el mensaje/);
+  assert.equal(recovery.response.tool_choice,"none");
+  assert.equal(spagFailureResponse(d),null);
+  assert.equal(spagCanEnd(d),false);
+  spagCallerTurn(d,"No");assert.equal(spagCanEnd(d),false);
+  spagCallerTurn(d,"Sí, terminemos");assert.equal(spagCanEnd(d),true);
+  assert.equal(d.delivered,false);
+});
+test("runtime schedules bounded failure recovery and does not enable tools for nonconsenting callers",()=>{
+  const source=readFileSync(new URL("./index.mjs",import.meta.url),"utf8");
+  assert.match(source,/spagShouldRetry\(state\.spagDelivery\)\|\|spagNeedsFailureTurn\(state\.spagDelivery\)/);
+  assert.match(source,/spagFailureResponse\(state\.spagDelivery\)/);
+  assert.match(source,/awaitingExitConsent/);
 });
